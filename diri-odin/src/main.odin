@@ -1868,7 +1868,8 @@ browser_apply_toolbar_action :: proc(app: ^App_State, bt: ^Browser_Tab_State, ac
 	}
 }
 
-// `place`: an image also goes in the text at the caret (inline_images.odin).
+// `place`: it also goes in the text at the caret (inline_images.odin). A folder's path is kept with a
+// "/" at its end: that is how its tile, and the agent, know it is one.
 composer_add_attachment :: proc(app: ^App_State, path: string, place := true) -> bool {
 	if app == nil || len(path) == 0 || len(app.composer_attachments) >= 8 do return false
 	p := strings.trim_space(path)
@@ -1876,11 +1877,12 @@ composer_add_attachment :: proc(app: ^App_State, path: string, place := true) ->
 	cp := strings.clone_to_cstring(p, context.temp_allocator)
 	probe := diri_os_probe_path(cp)
 	if probe < 0 do return false // Missing or iCloud dataless placeholder
+	if probe == 2 && !strings.has_suffix(p, "/") do p = strings.concatenate({p, "/"}, context.temp_allocator)
 	for ex in app.composer_attachments {
 		if ex == p do return false
 	}
 	append(&app.composer_attachments, strings.clone(p))
-	if place && att_is_image_path(p) do _ = composer_inline_insert(app, p)
+	if place do _ = composer_inline_insert(app, p)
 	return true
 }
 
@@ -2402,7 +2404,7 @@ edit_queued_message_in_composer :: proc(app: ^App_State, thread_id: string, qidx
 	queue_edit_begin(thread_id, th.queued[:], qidx) // followup_queue.odin
 	// Load queued prompt + attachments back into composer cleanly!
 	ask_ui_composer_taken(app) // ask_ui.odin: an open question's card leaves it alone
-	composer_load_prompt(app, prompt_copy, q.attachments[:]) // "[Image N]" back in place (inline_images.odin)
+	composer_load_prompt(app, prompt_copy, q.attachments[:]) // its attachments back in place (inline_images.odin)
 	composer_quotes_absorb(app) // leading blockquotes back to quote cards (composer_quotes.odin)
 	if daemon_client_connected(&app.client) && len(qid) > 0 {
 		daemon_client_remove_queued(&app.client, thread_id, qid)
@@ -2433,10 +2435,14 @@ submit_prompt :: proc(app: ^App_State, prompt_in_raw: string, open_in_split: boo
 	if from_box && msg_edit_waits(app) do return // message_actions.odin
 	// Ending an edit below puts the draft back into the box, under a prompt that still points there.
 	if g_msg_act.edit_mi >= 0 do prompt_in_raw = strings.clone(prompt_in_raw, context.temp_allocator)
-	prompt_in := composer_inline_export(app, prompt_in_raw) // images in the text become "[Image N]" (inline_images.odin)
-	if ask_ui_intercept_submit(app, prompt_in) do return // answers an open agent question (ask_ui.odin)
+	// An answer, an edit of a sent prompt and a schedule go out without this box's attachments: their
+	// text names each one by its path (inline_images.odin).
+	with_paths := inline_runes_to_text(prompt_in_raw)
+	if ask_ui_intercept_submit(app, with_paths) do return // answers an open agent question (ask_ui.odin)
+	// Anything else: attachments in the text become "[Image N]" / "[File N]".
+	prompt_in := g_msg_act.edit_mi >= 0 ? with_paths : composer_inline_export(app, prompt_in_raw)
 	if mcpx_intercept_submit(app, prompt_in) do return // /mcp quick-connect palette (mcpx_palette.odin)
-	if sched_intercept_submit(app, prompt_in) do return // makes a schedule (schedules_ui.odin)
+	if sched_intercept_submit(app, prompt_in_raw) do return // makes a schedule (schedules_ui.odin)
 	prompt := composer_quotes_compose(prompt_in) // Reply / Quote cards lead as blockquotes (composer_quotes.odin)
 	prompt = composer_context_compose(prompt) // @thread / @project / #PR refs (composer_context.odin)
 	prompt = composer_paste_compose(prompt) // large pasted-text chips (composer_paste.odin)
@@ -2514,7 +2520,7 @@ submit_prompt :: proc(app: ^App_State, prompt_in_raw: string, open_in_split: boo
 		} else {
 			daemon_client_send_prompt(&app.client, tid, gidx, mid, prompt, cwd, app.composer_attachments[:], mode, effort_for_spec(model_spec_by_id(mid)), len(tid) == 0 ? remote_chat_target_new(app) : {}, queue_before = queue_edit_take(tid))
 			// A follow-up that lands as a bubble (not queued behind a running turn) moves there too (home_send.odin).
-			if len(tid) > 0 && live_now != nil && !live_now.running && !open_in_split && split_active_index(app) < 0 && len(user_bubble_body(prompt)) == len(prompt) && !text_only_pictures(prompt, app.composer_attachments[:]) {
+			if len(tid) > 0 && live_now != nil && !live_now.running && !open_in_split && split_active_index(app) < 0 && len(user_bubble_body(prompt)) == len(prompt) && !text_only_atts(prompt, app.composer_attachments[:]) {
 				home_send_follow_start(tid, prompt, len(live_now.messages))
 			}
 		}
@@ -4045,9 +4051,9 @@ measure_chat_message :: proc(live: ^Store_Thread, mi: int, col_w: f32, sm: Size_
 			u_att_h, u_bub_h, _, _ := chat_user_block_h(m, col_w, sm.body_pt) // msg_header.odin
 			return u_att_h + u_bub_h + USER_TURN_GAP + setup_cards_height_after_msg(live, mi, rw), 0
 		}
-		u_pics := user_msg_only_pictures(m) // no bubble (inline_images.odin)
-		cy += user_att_block_h(m.attachments[:], min(col_w * 0.80, 420.0), !u_pics) + 14.0
-		if !u_pics {
+		u_bare := user_msg_only_atts(m) // no bubble (inline_images.odin)
+		cy += user_att_block_h(m.attachments[:], min(col_w * 0.80, 420.0), !u_bare, user_msg_ref_mask(m)) + 14.0
+		if !u_bare {
 			_, u_bub_h, _, _ := split_user_bubble_size(user_msg_display_text(m), col_w, sm.body_pt, m.user_open, m.fold) // msg_header.odin
 			cy += u_bub_h
 		}
@@ -7158,13 +7164,13 @@ app_frame :: proc "c" (
 						defer if is_foc do chat_find_note_runs(mi, &g_app.words_wi, f_run0, f_seg0)
 						if m.from_user {
 							u_zoom := ZOOM_KEY_CHAT | u64(pi + 1) << 40 | u64(mi) << 8
-							u_ref_mask := m.att_refs >= ATT_REFS_V1 ? inline_ref_mask(m.text, m.attachments[:]) : 0
+							u_ref_mask := user_msg_ref_mask(&m)
 							split_max_bw := min(p_col_w * 0.80, 420.0)
-							u_pics := user_msg_only_pictures(&m) // no bubble (inline_images.odin)
-							u_att_h := user_att_block_h(m.attachments[:], split_max_bw, !u_pics)
+							u_bare := user_msg_only_atts(&m) // no bubble (inline_images.odin)
+							u_att_h := user_att_block_h(m.attachments[:], split_max_bw, !u_bare, u_ref_mask)
 							_ = draw_user_attachments(&dl, m.attachments[:], p_col_x + p_col_w, cy, split_max_bw, &th, u_zoom, u_ref_mask)
 							cy += u_att_h
-							if !u_pics {
+							if !u_bare {
 								u_disp := user_msg_display_text(&m) // images in place (inline_images.odin)
 								bw, bh, wrap_w, text_dx := split_user_bubble_size(u_disp, p_col_w, chat_sm.body_pt, m.user_open, m.fold) // msg_header.odin
 								br := Rect{p_col_x + p_col_w - bw, cy, bw, bh}
@@ -7590,7 +7596,7 @@ app_frame :: proc "c" (
 							max_bw := user_bubble_max_w(col_w)
 							// Attachments: thumbnails + file chips in a row above the bubble (msg_header.odin)
 							att_h, u_bub_h, lh, used_w := chat_user_block_h(m, col_w, chat_sm.body_pt)
-							u_ref_mask := m.att_refs >= ATT_REFS_V1 ? inline_ref_mask(m.text, m.attachments[:]) : 0
+							u_ref_mask := user_msg_ref_mask(m)
 							att_r := draw_user_attachments(&dl, m.attachments[:], col_x + col_w, cy, max_bw, &th, ZOOM_KEY_CHAT | u64(mi) << 8, u_ref_mask)
 							cy += att_h
 							bw, text_dx := user_bubble_fit(used_w, 14.0, USER_BUBBLE_R, max_bw) // msg_header.odin
@@ -10101,6 +10107,6 @@ test_composer_attachment_rejects_root_and_parses_paths :: proc(t: ^testing.T) {
 	added := composer_attach_files_from_blob(app, blob)
 	testing.expect_value(t, added, 2)
 	testing.expect_value(t, len(app.composer_attachments), 2)
-	testing.expect_value(t, app.composer_attachments[0], "/tmp")
+	testing.expect_value(t, app.composer_attachments[0], "/tmp/") // a folder
 	testing.expect_value(t, app.composer_attachments[1], "/etc/hosts")
 }
